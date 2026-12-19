@@ -40,7 +40,7 @@ pip install python-telegram-bot
 
 ### Configuration
 
-Edit `dx-cluster_telnet.py` to configure:
+Edit `dx-cluster_telegram.py` to configure:
 
 - **Telnet server, port, username, and password**
 
@@ -67,7 +67,7 @@ Edit `user_config.json` to set up your own admin user:
 
 ### Start Script:
 ```bash
-python .\dx-cluster_telnet.py
+python .\dx-cluster_telegram.py
 ```
 
 ---
@@ -94,4 +94,4 @@ python .\dx-cluster_telnet.py
 - `/hilfe` – Display the help page
 
 **For Role: Admin**
-- `/approve <username> <role>` – Approve a new user and assign permissions
+- `/approve <username|chat_id> [user|admin]` – Approve a new user and assign permissions (users without a Telegram username can be approved by chat ID)
