@@ -3,9 +3,14 @@ import csv
 import os
 from datetime import datetime, timezone
 
-# Log-Ordner relativ zum Skript, nicht zum Arbeitsverzeichnis
+# Default log folder next to the script. The bot calls set_log_dir() at start-up
+# with the folder from the configuration (LOG_DIR / DATA_DIR).
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log")
-os.makedirs(LOG_DIR, exist_ok=True)
+
+def set_log_dir(path):
+    """Use another folder for all log files (created on first write)."""
+    global LOG_DIR
+    LOG_DIR = str(path)
 
 DX_HEADERS = [
     "timestamp", 
@@ -41,6 +46,7 @@ def get_error_logfile_path():
 def init_file_if_missing(filepath, headers):
     """Legt Datei mit Header an, falls sie noch nicht existiert."""
     if not os.path.exists(filepath):
+        os.makedirs(os.path.dirname(filepath), exist_ok=True)
         with open(filepath, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(headers)

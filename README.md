@@ -32,42 +32,40 @@ By Ham Radio Operator **DH6WM**
 git clone https://github.com/DH6WM/dx-cluster_telegram.git
 cd dx-cluster_telegram
 
-pip install telnetlib3
-pip install python-telegram-bot
+pip install -r requirements.txt
 ```
 
 ---
 
 ### Configuration
 
-Edit `dx-cluster_telegram.py` to configure:
+All settings live in a `.env` file **outside** the repository, so updates never overwrite your token or user data.
 
-- **Telnet server, port, username, and password**
+```bash
+sudo mkdir -p /etc/dx-cluster-bot
+sudo cp .env.example /etc/dx-cluster-bot/.env
+sudo chmod 600 /etc/dx-cluster-bot/.env
+```
 
-- **Telegram bot token**  
-  - Set it directly in the `bot_token` variable  
-  - Or load it from an environment variable (recommended for security)
+Edit the file and set at least `TELEGRAM_BOT_TOKEN` and `TELNET_HOST`. See `.env.example` for all options (Telnet login, reconnect timing, radius prefixes, data and log folders).
 
-- **Cluster radius**  
-  - Configurable via the `RADIUS_PREFIXES` variable  
-  - Currently set to Germany and its immediate neighboring countries
+The bot looks for the file in this order: `--env-file PATH`, the `DXBOT_ENV_FILE` environment variable, `/etc/dx-cluster-bot/.env`, `./.env`.
 
 ### Telegram Bot Setup
 
-Edit `user_config.json` to set up your own admin user:
-
 - Create a new bot by contacting [@BotFather](https://t.me/BotFather) on Telegram
-- Follow the instructions and copy your API token
+- Follow the instructions and put the token into `TELEGRAM_BOT_TOKEN`
 - Start a chat with your bot
 - Open the following URL in your browser (replace `<BotToken>` with your token):  
 `https://api.telegram.org/bot<BotToken>/getUpdates`
 - Find your own chat ID under `result/message/from/id`
-- Copy that ID into `user_config.json` by replacing `<your Chat ID>`
-
+- Copy `user_config.example.json` to `user_config.json` in your `DATA_DIR` and replace `<your Chat ID>` with that ID
 
 ### Start Script:
 ```bash
-python .\dx-cluster_telegram.py
+python dx-cluster_telegram.py
+# or with an explicit config file
+python dx-cluster_telegram.py --env-file /path/to/.env
 ```
 
 ---

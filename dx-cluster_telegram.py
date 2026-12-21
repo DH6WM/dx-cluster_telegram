@@ -1,72 +1,30 @@
+import argparse
 import asyncio
 import telnetlib3
 import re
 import os
 import json
+import sys
 
 from datetime import datetime
 from telegram import Bot
 from telegram.ext import Application, CommandHandler
 # ==============================================================================
-from log_util import log_dx_spot, log_message, log_error
+from config import ConfigError, Settings, load_settings
+from log_util import log_dx_spot, log_message, log_error, set_log_dir
 # ==============================================================================
 
-# Telnet Config
-HOST = 'db0erf.de'      # enter Telnet Server 
-PORT = 41113            # enter Telnet Port
-TELNET_USER = ''        # enter Telnet Username
-TELNET_PW = ''          # enter Telnet PW (empty if none)
-RECONNECT_INTERVAL = 10 # Sekunden
-READ_TIMEOUT = 600      # Sekunden ohne empfangene Zeile, danach wird neu verbunden
+# Settings (token, Telnet server, paths, radius prefixes) come from the .env
+# file, see config.py and .env.example. Loaded in main().
+settings: Settings | None = None
 
-# Telegram Config
-bot_token = ''          # enter API Key
-bot: Bot | None = None  # wird in start_bot_and_monitor() auf application.bot gesetzt
+# Telegram Bot, wird in start_bot_and_monitor() auf application.bot gesetzt
+bot: Bot | None = None
 
-# User Config File (relativ zum Skript, nicht zum Arbeitsverzeichnis)
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(BASE_DIR, 'user_config.json')
+# User database, loaded from settings.user_db_file
 user_config = {}
 
 VALID_ROLES = ("user", "admin")
-
-RADIUS_PREFIXES = [
-    # Deutschland
-    "DA", "DB", "DC", "DD", "DE", "DF", "DG", "DH", "DI", "DJ", "DK", "DL", "DM", "DN", "DO", "DQ", "DR",  # alle deutschen Prefixe
-
-    # Österreich
-    "OE",  # alle OE-Regionen sind OE1 bis OE9
-
-    # Schweiz & Liechtenstein
-    "HB9", "HB3", "HB0",  # HB9 (CH), HB3 (Einsteiger), HB0 (Liechtenstein)
-
-    # Frankreich
-    "F", "TM", "TO", "TX",  # F = regulär, TM = Sonderstationen, TO/TX oft Überseegebiete
-
-    # Luxemburg
-    "LX",
-
-    # Belgien
-    "ON", "OO", "OR", "OT",  # ON regulär, andere für Events/Sonderstationen
-
-    # Niederlande
-    "PA", "PB", "PC", "PD", "PE", "PF", "PG", "PH", "PI",  # alle niederländischen Amateurpräfixe
-
-    # Dänemark
-    "OZ", "5P",
-
-    # Polen
-    "SP", "SN", "SQ", "SO", "HF", "3Z",
-
-    # Tschechien
-    "OK", "OL",
-
-    # Slowakei
-    # "OM",
-
-    # optional: Erweiterbar um Nachbarländer 2. Ordnung oder entfernte Partnerregionen
-    # z.B. "LA" (Norwegen), "SM" (Schweden), "YO" (Rumänien) je nach Projektziel
-]
 
 # ==============================================================================
 
@@ -91,8 +49,8 @@ def display_name(chat_id, username=None) -> str:
 
 def load_config():
     global user_config
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+    if settings.user_db_file.exists():
+        with open(settings.user_db_file, 'r', encoding='utf-8') as f:
             user_config = json.load(f)
             log("Konfig erfolgreich geladen.")
     else:
@@ -103,10 +61,10 @@ def update_config():
     try:
         # Erst in eine Temp-Datei schreiben und dann ersetzen, damit die Config
         # bei einem Absturz während des Schreibens nicht kaputtgeht.
-        tmp_file = CONFIG_FILE + ".tmp"
+        tmp_file = settings.user_db_file.with_name(settings.user_db_file.name + ".tmp")
         with open(tmp_file, 'w', encoding='utf-8') as f:
             json.dump(user_config, f, indent=4, ensure_ascii=False)
-        os.replace(tmp_file, CONFIG_FILE)
+        os.replace(tmp_file, settings.user_db_file)
         log("Konfiguration erfolgreich gespeichert.")
     except Exception as e:
         log(f"Fehler beim Speichern der Konfiguration: {e}")
@@ -377,7 +335,7 @@ async def status(update, context):
         f"- Suffix-Filter     : `{md_code(', '.join(suffix) or 'Keine')}`\n"
         f"- Call-Filter        : `{md_code(', '.join(call) or 'Keine')}`\n"
         f"- Radius-Filter     : `{md_code(radius)}`\n\n"
-        f"🌐 Verbunden mit: `{HOST}`\n\n"
+        f"🌐 Verbunden mit: `{settings.telnet_host}`\n\n"
         f"📝 Nutze /hilfe um alle verfügbaren Befehle zu sehen",
         parse_mode="Markdown"
     )
@@ -656,7 +614,7 @@ def spot_matches_user(data, target, sender) -> bool:
     # - Wenn Radius aus ist: ganz normal
     # - Wenn Radius an ist: dann muss ein Radius-Match UND ein Benutzerfilter-Match vorliegen
     if radius_active:
-        radius_match = any(sender.startswith(r) for r in RADIUS_PREFIXES)
+        radius_match = any(sender.startswith(r) for r in settings.radius_prefixes)
         return radius_match and filter_match
     return filter_match
 
@@ -666,15 +624,15 @@ async def monitor_connection():
     while True:
         writer = None
         try:
-            log(f"Verbinde mit {HOST}:{PORT} ...")
-            await send_telegram_message(f"Versuche Verbindung zu {HOST}:{PORT}", target = "admin")
-            reader, writer = await telnetlib3.open_connection(HOST, PORT)
+            log(f"Verbinde mit {settings.telnet_host}:{settings.telnet_port} ...")
+            await send_telegram_message(f"Versuche Verbindung zu {settings.telnet_host}:{settings.telnet_port}", target = "admin")
+            reader, writer = await telnetlib3.open_connection(settings.telnet_host, settings.telnet_port)
             log("Verbindung hergestellt.")
             await send_telegram_message("Telnet-Verbindung erfolgreich hergestellt.", target = "admin")
 
             # Optional: Anmeldung o. Ä.
-            writer.write(f"{TELNET_USER}\n")
-            writer.write(f"{TELNET_PW}\n")
+            writer.write(f"{settings.telnet_user}\n")
+            writer.write(f"{settings.telnet_password}\n")
             await asyncio.sleep(1)
             
             # Name setzen
@@ -705,9 +663,9 @@ async def monitor_connection():
             while True:
                 try:
                     # Timeout, damit eine "tote" Verbindung (z.B. halboffene TCP-Verbindung) erkannt wird
-                    line = await asyncio.wait_for(reader.readline(), timeout=READ_TIMEOUT)
+                    line = await asyncio.wait_for(reader.readline(), timeout=settings.read_timeout)
                 except asyncio.TimeoutError:
-                    raise ConnectionError(f"Seit {READ_TIMEOUT} Sekunden keine Daten empfangen")
+                    raise ConnectionError(f"Seit {settings.read_timeout} Sekunden keine Daten empfangen")
 
                 if not line:
                     raise ConnectionError("Verbindung unterbrochen")
@@ -751,9 +709,9 @@ async def monitor_connection():
         except Exception as e:
             await send_telegram_message(f"❌ Telnet-Verbindung verloren: {e}", target = "admin")
             log (f"Fehler: {e}")
-            log (f"Neuer Verbindungsversuch in {RECONNECT_INTERVAL} Sekunden ...")
+            log (f"Neuer Verbindungsversuch in {settings.reconnect_interval} Sekunden ...")
             log_error(e, context = "Telnet-Verbindung verloren!")
-            await asyncio.sleep(RECONNECT_INTERVAL)
+            await asyncio.sleep(settings.reconnect_interval)
         finally:
             # Alte Verbindung immer schließen, bevor neu verbunden wird
             if writer is not None:
@@ -765,7 +723,7 @@ async def monitor_connection():
 # Telegram-Bot starten und mit Befehlen reagieren
 async def start_bot_and_monitor():
     global bot
-    application = Application.builder().token(bot_token).build()
+    application = Application.builder().token(settings.bot_token).build()
     bot = application.bot
 
     # Befehlshandler hinzufügen
@@ -791,8 +749,22 @@ async def start_bot_and_monitor():
         await application.stop()
         await application.shutdown()
 
-# Main-Funktion starten
-if __name__ == '__main__':
+def main():
+    global settings
+    parser = argparse.ArgumentParser(description="DX Cluster -> Telegram bot")
+    parser.add_argument("--env-file", help="path to the .env config file (default: $DXBOT_ENV_FILE, /etc/dx-cluster-bot/.env, ./.env)")
+    args = parser.parse_args()
+
+    try:
+        settings = load_settings(args.env_file)
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    set_log_dir(settings.log_dir)
+    log(f"Config: {settings.env_file or 'environment only'} | Daten: {settings.data_dir} | Logs: {settings.log_dir}")
+
     # JSON in Variable laden
     load_config()
     # Starte den Bot und das Telnet-Monitoring innerhalb einer Event-Schleife
@@ -801,3 +773,7 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         log("Beendet durch Benutzer.")
         log_message("Script beendet durch Benutzer.", level="info")
+
+
+if __name__ == '__main__':
+    main()
