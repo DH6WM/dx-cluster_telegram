@@ -1,16 +1,11 @@
-import sys
-from pathlib import Path
-
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import config  # noqa: E402
-from config import ConfigError, load_settings  # noqa: E402
+from dxbot import config
+from dxbot.config import ConfigError, load_settings
 
 ENV_VARS = (
     "DXBOT_ENV_FILE", "TELEGRAM_BOT_TOKEN", "TELNET_HOST", "TELNET_PORT", "TELNET_USER",
-    "TELNET_PASSWORD", "RECONNECT_INTERVAL", "READ_TIMEOUT", "RADIUS_PREFIXES", "DATA_DIR", "LOG_DIR",
+    "TELNET_PASSWORD", "RECONNECT_INTERVAL", "READ_TIMEOUT", "RADIUS_PREFIXES", "DATA_DIR", "LOG_DIR", "ADMIN_CONTACT",
 )
 
 

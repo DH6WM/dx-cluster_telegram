@@ -9,7 +9,7 @@ Where the ``.env`` file is looked up (first match wins):
 1. the path given with ``--env-file PATH`` on the command line
 2. the path in the environment variable ``DXBOT_ENV_FILE``
 3. ``/etc/dx-cluster-bot/.env``
-4. ``.env`` next to this script (handy for local development, git-ignored)
+4. ``.env`` in the repository folder (handy for local development, git-ignored)
 
 Variables that are already set in the process environment (for example via
 ``EnvironmentFile=`` in a systemd unit) take precedence over the ``.env`` file.
@@ -24,7 +24,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-BASE_DIR = Path(__file__).resolve().parent
+# Repository root (one level above this package)
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 DEFAULT_ENV_FILES = (
     Path("/etc/dx-cluster-bot/.env"),
@@ -73,6 +74,7 @@ class Settings:
     radius_prefixes: tuple[str, ...]
     data_dir: Path
     log_dir: Path
+    admin_contact: str
     env_file: Path | None
 
     @property
@@ -153,5 +155,6 @@ def load_settings(cli_env_file: str | None = None) -> Settings:
         radius_prefixes=radius,
         data_dir=data_dir,
         log_dir=log_dir,
+        admin_contact=os.environ.get("ADMIN_CONTACT", "").strip(),
         env_file=env_file,
     )
