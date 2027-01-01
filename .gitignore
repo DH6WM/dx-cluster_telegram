@@ -205,3 +205,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# DX Cluster bot: local config and runtime data (keep outside the repo)
+user_config.json
+user_config.json.tmp
+log/
