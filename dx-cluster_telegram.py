@@ -17,14 +17,18 @@ PORT = 41113            # enter Telnet Port
 TELNET_USER = ''        # enter Telnet Username
 TELNET_PW = ''          # enter Telnet PW (empty if none)
 RECONNECT_INTERVAL = 10 # Sekunden
+READ_TIMEOUT = 600      # Sekunden ohne empfangene Zeile, danach wird neu verbunden
 
 # Telegram Config
 bot_token = ''          # enter API Key
-bot = Bot(token=bot_token)
+bot: Bot | None = None  # wird in start_bot_and_monitor() auf application.bot gesetzt
 
-# User Config File
-CONFIG_FILE = 'user_config.json'
+# User Config File (relativ zum Skript, nicht zum Arbeitsverzeichnis)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(BASE_DIR, 'user_config.json')
 user_config = {}
+
+VALID_ROLES = ("user", "admin")
 
 RADIUS_PREFIXES = [
     # Deutschland
@@ -55,7 +59,7 @@ RADIUS_PREFIXES = [
     "SP", "SN", "SQ", "SO", "HF", "3Z",
 
     # Tschechien
-    "OK", "OL"
+    "OK", "OL",
 
     # Slowakei
     # "OM",
@@ -70,6 +74,21 @@ def log(message):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {message}")
     log_message(message, level="log")
 
+def md_escape(text) -> str:
+    """Escaped Sonderzeichen für Telegram parse_mode="Markdown" (außerhalb von `Code`)."""
+    text = str(text)
+    for ch in ("\\", "_", "*", "`", "["):
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+def md_code(text) -> str:
+    """Inhalt für `Code`-Blöcke: Backticks lassen sich dort nicht escapen, daher ersetzen."""
+    return str(text).replace("`", "'")
+
+def display_name(chat_id, username=None) -> str:
+    """Anzeigename: @username, falls vorhanden, sonst die Chat-ID."""
+    return f"@{username}" if username else f"ID {chat_id}"
+
 def load_config():
     global user_config
     if os.path.exists(CONFIG_FILE):
@@ -82,8 +101,12 @@ def load_config():
         
 def update_config():
     try:
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+        # Erst in eine Temp-Datei schreiben und dann ersetzen, damit die Config
+        # bei einem Absturz während des Schreibens nicht kaputtgeht.
+        tmp_file = CONFIG_FILE + ".tmp"
+        with open(tmp_file, 'w', encoding='utf-8') as f:
             json.dump(user_config, f, indent=4, ensure_ascii=False)
+        os.replace(tmp_file, CONFIG_FILE)
         log("Konfiguration erfolgreich gespeichert.")
     except Exception as e:
         log(f"Fehler beim Speichern der Konfiguration: {e}")
@@ -94,7 +117,7 @@ def ensure_user_exists(chat_id, username=None):
     neu = False
     if chat_id not in user_config:
         user_config[chat_id] = {
-            "username": username,
+            "username": username or "",
             "status": "new",  # Standardwert für neue User
             "role": "",
             "prefix": [],
@@ -152,28 +175,36 @@ def get_band_from_frequency(freq_khz: float) -> str:
     # Kein passendes Band gefunden
     return "unknown"
 
+KNOWN_MODES = [
+    # Digitale Modi
+    "FT8", "FT4", "JT65", "JT9", "PSK31", "PSK63", "PSK125", "RTTY", "OLIVIA",
+    "MFSK", "MSK144", "JS8", "ROS", "THOR", "THROB", "CONTESTIA", "DOMINOEX",
+    "HELL", "SSTV", "CW", "PACKET", "PACTOR", "WINMOR", "VARA", "ARDOP", "ATV",
+
+    # Sprachmodi
+    "SSB", "LSB", "USB", "AM", "FM", "DV", "DSTAR", "FREEDV", "C4FM", "DMR",
+
+    # Satelliten-/Telemetrie-Modi
+    "BPSK", "AFSK", "FSK", "GMSK", "QPSK", "AX.25",
+
+    # Sondermodi / exotisch
+    "WSPR", "FSQ", "MT63", "FELDHELL", "Q15X25", "NBEMS", "EASYPAL"
+]
+
+# Feste Reihenfolge (längste zuerst, z.B. C4FM vor FM) und Treffer nur als ganzes Wort,
+# damit z.B. "HELLO" nicht als HELL oder "JAMES" nicht als AM erkannt wird.
+MODE_PATTERNS = [
+    (mode, re.compile(rf"(?<![A-Z0-9]){re.escape(mode)}(?![A-Z0-9])"))
+    for mode in sorted(dict.fromkeys(KNOWN_MODES), key=len, reverse=True)
+]
+
 #  versucht, die Betriebsart aus der Frequenz abzulesen.
 def detect_mode(frequency_khz: float, comment: str, band: str) -> str | None:
-    known_modes = {
-        # Digitale Modi
-        "FT8", "FT4", "JT65", "JT9", "PSK31", "PSK63", "PSK125", "RTTY", "OLIVIA",
-        "MFSK", "MSK144", "JS8", "ROS", "THOR", "THROB", "CONTESTIA", "DOMINOEX",
-        "HELL", "SSTV", "CW", "PACKET", "PACTOR", "WINMOR", "VARA", "ARDOP", "ATV",
-
-        # Sprachmodi
-        "SSB", "LSB", "USB", "AM", "FM", "DV", "DSTAR", "FREEDV", "C4FM", "DMR",
-
-        # Satelliten-/Telemetrie-Modi
-        "CW", "FM", "SSB", "BPSK", "AFSK", "FSK", "GMSK", "QPSK", "AX.25",
-
-        # Sondermodi / exotisch
-        "WSPR", "FSQ", "MT63", "FELDHELL", "Q15X25", "NBEMS", "EASYPAL"
-    }
     comment_upper = comment.upper()
 
-    # Prüfe Kommentar auf bekannte Modi
-    for mode in known_modes:
-        if mode in comment_upper:
+    # Prüfe Kommentar auf bekannte Modi (nur ganze Wörter, längste zuerst)
+    for mode, pattern in MODE_PATTERNS:
+        if pattern.search(comment_upper):
             return mode
 
     # Frequenzbasierte Mode-Erkennung nur auf relevanten Frequenzen des Bandes
@@ -216,7 +247,8 @@ async def parse_dx_spot(line: str):
 
         # Regex: Sender, Frequenz, Ziel, Kommentar, UTC-Zeit
         match = re.match(
-            r"(\w+):\s+([0-9.]+)\s+([A-Z0-9/]+)\s+(.*?)\s*(\d{4}Z)", rest, re.IGNORECASE
+            # Sender darf auch '/', '-' und '#' enthalten (z.B. OE1ABC/P, DK9IP-# vom RBN)
+            r"([A-Z0-9/#-]+):\s+([0-9.]+)\s+([A-Z0-9/]+)\s+(.*?)\s*(\d{4}Z)", rest, re.IGNORECASE
         )
 
         if not match:
@@ -225,6 +257,9 @@ async def parse_dx_spot(line: str):
             raise ValueError("Zeile entspricht nicht dem erwarteten Format.")
 
         sender_call, frequency_str, target_call, comment, time_utc = match.groups()
+        # Rufzeichen vereinheitlichen, da die Filter in Großbuchstaben gespeichert werden
+        sender_call = sender_call.upper()
+        target_call = target_call.upper()
         frequency = float(frequency_str)
         band = get_band_from_frequency(frequency)
         comment_clean = comment.strip()
@@ -273,8 +308,10 @@ async def befehls_init(update, context):
     
     # Wenn der User neu angelegt wurde, Admins und den User informieren und Command abbrechen
     if neu:
+        approve_arg = username or chat_id
         await send_telegram_message(
-                    text=f"📢 Neuer User @{username} wurde hinzugefügt und wartet auf Freischaltung.",
+                    text=f"📢 Neuer User {display_name(chat_id, username)} wurde hinzugefügt und wartet auf Freischaltung.\n"
+                         f"Freischalten mit: /approve {approve_arg}",
                     target="admin"
                 )
         await update.message.reply_text("🚫 Du bist nicht freigeschaltet. @DH6WM wurde über deine Anfrage informiert und wird diese in kürze bearbeiten.")
@@ -330,16 +367,16 @@ async def status(update, context):
     prefix = user_config[chat_id].get("prefix", [])
     suffix = user_config[chat_id].get("suffix", [])
     call = user_config[chat_id].get("call", [])
-    radius = user_config[chat_id].get("radius", [])
+    radius = user_config[chat_id].get("radius", "off")
     user_status_value = user_config[chat_id].get("status", "inactive")
     
     await update.message.reply_text(
         f"📡 *Dein aktueller Status:*\n"
         f"- Benachrichtigungen: `{user_status_value}`\n"
-        f"- Prefix-Filter     : `{', '.join(prefix) or 'Keine'}`\n"
-        f"- Suffix-Filter     : `{', '.join(suffix) or 'Keine'}`\n"
-        f"- Call-Filter        : `{', '.join(call) or 'Keine'}`\n"
-        f"- Radius-Filter     : `{(radius)}`\n\n"
+        f"- Prefix-Filter     : `{md_code(', '.join(prefix) or 'Keine')}`\n"
+        f"- Suffix-Filter     : `{md_code(', '.join(suffix) or 'Keine')}`\n"
+        f"- Call-Filter        : `{md_code(', '.join(call) or 'Keine')}`\n"
+        f"- Radius-Filter     : `{md_code(radius)}`\n\n"
         f"🌐 Verbunden mit: `{HOST}`\n\n"
         f"📝 Nutze /hilfe um alle verfügbaren Befehle zu sehen",
         parse_mode="Markdown"
@@ -371,7 +408,7 @@ async def filter_command(update, context):
     raw_values  = context.args[1:]  # kann leer sein für leeren Filter
 
     if filter_type not in ["prefix", "suffix", "call", "radius"]:
-        await update.message.reply_text("❌ Unbekannter Filtertyp. Benutze prefix, suffix oder call.")
+        await update.message.reply_text("❌ Unbekannter Filtertyp. Benutze prefix, suffix, call oder radius.")
         return
      
     # RADIUS separat behandeln
@@ -408,7 +445,7 @@ async def filter_command(update, context):
 
     # Antwort an den User
     await update.message.reply_text(
-        f"✅ Dein {filter_type}-Filter wurde aktualisiert auf: `{', '.join(user_config[chat_id][f'{filter_type}']) or 'Keine'}`",
+        f"✅ Dein {filter_type}-Filter wurde aktualisiert auf: `{md_code(', '.join(user_config[chat_id][filter_type]) or 'Keine')}`",
         parse_mode="Markdown"
     )
 
@@ -450,79 +487,80 @@ async def approve(update, context):
 
     # ✅ Syntaxprüfung
     if len(context.args) < 1:
-        await update.message.reply_text("ℹ️ Verwendung: /approve <username> [user|admin]")
+        await update.message.reply_text("ℹ️ Verwendung: /approve <username|chat_id> [user|admin]")
         return
 
-    target_username = context.args[0].lstrip("@").lower()
+    target_arg = context.args[0].lstrip("@").lower()
     new_role = context.args[1].lower() if len(context.args) > 1 else "user"
 
-    approved = False
+    if new_role not in VALID_ROLES:
+        await update.message.reply_text(f"❌ Unbekannte Rolle. Erlaubt sind: {', '.join(VALID_ROLES)}")
+        return
 
-    for uid, user_data in user_config.items():
-        if user_data.get("username", "").lower() == target_username:
-            current_status = user_data.get("status", "new")
-
-            # ⚠️ Benutzer wurde bereits freigeschaltet
-            if current_status != "new":
-                if user_data["role"] == new_role:
-                    await update.message.reply_text(
-                        f"ℹ️ @{target_username} wurde bereits freigeschaltet (Status: `{current_status}`).",
-                        parse_mode="Markdown"
-                    )
-                    return
-                
-                # Nur Rollenupdate
-                else:
-                    user_data["role"] = new_role
-                    update_config()
-                    
-                    # Befehlssender über Befehlslauf informieren
-                    await update.message.reply_text(
-                    f"✅ Benutzer @{target_username} wurde eine neue Rolle zugewiesen. (Rolle: *{new_role}*).",
-                    parse_mode="Markdown"
-                    )
-                    
-                     # 📬 Zielnutzer über Rollenänderung informieren
-                    try:
-                        await send_telegram_message(
-                            text=f"ℹ️ Hallo @{target_username}, deine Rolle wurde auf *{new_role}* geändert.",
-                            target=uid
-                        )
-                    except Exception as e:
-                        log(f"Fehler beim Benachrichtigen von {target_username}: {e}")
-                        log_error(e, context = "Approve: Fehler beim benachrichtigen (Rollenupdate).")
-
-                    return
-                
-            # ✅ Freischalten und Rolle setzen
-            user_data["status"] = "inactive"
-            user_data["role"] = new_role
-            update_config()
-
-            await update.message.reply_text(
-                f"✅ Benutzer @{target_username} wurde freigeschaltet (Status: *inactive*, Rolle: *{new_role}*).",
-                parse_mode="Markdown"
-            )
-
-            # 📬 Zielnutzer benachrichtigen (sofern Chat-ID vorhanden)
-            try:
-                await send_telegram_message(
-                    text=f"👋 Hallo @{target_username}, du wurdest soeben freigeschaltet! Du kannst jetzt /start verwenden um den Bot zu aktivieren.",
-                    target=uid
-                )
-            except Exception as e:
-                log(f"Fehler beim Benachrichtigen von {target_username}: {e}")
-                log_error(e, context = "Approve: Fehler beim benachrichtigen (Freischaltung).")
-
-            approved = True
-            break
+    # Benutzer per Chat-ID oder Username suchen (Username kann leer/None sein)
+    uid = None
+    if target_arg in user_config:
+        uid = target_arg
+    else:
+        for cid, data in user_config.items():
+            if (data.get("username") or "").lower() == target_arg:
+                uid = cid
+                break
 
     # ❌ Kein passender Benutzer gefunden
-    if not approved:
-        await update.message.reply_text(f"❌ Kein Benutzer mit dem Namen @{target_username} gefunden.")
+    if uid is None:
+        await update.message.reply_text(f"❌ Kein Benutzer mit dem Namen/der ID {target_arg} gefunden.")
+        return
+
+    user_data = user_config[uid]
+    name = md_escape(display_name(uid, user_data.get("username")))
+    name_plain = display_name(uid, user_data.get("username"))
+    current_status = user_data.get("status", "new")
+
+    # ⚠️ Benutzer wurde bereits freigeschaltet
+    if current_status != "new":
+        if user_data.get("role") == new_role:
+            await update.message.reply_text(
+                f"ℹ️ {name} wurde bereits freigeschaltet (Status: `{md_code(current_status)}`).",
+                parse_mode="Markdown"
+            )
+            return
+
+        # Nur Rollenupdate
+        user_data["role"] = new_role
+        update_config()
+
+        # Befehlssender über Befehlslauf informieren
+        await update.message.reply_text(
+            f"✅ Benutzer {name} wurde eine neue Rolle zugewiesen. (Rolle: *{new_role}*).",
+            parse_mode="Markdown"
+        )
+
+        # 📬 Zielnutzer über Rollenänderung informieren
+        await send_telegram_message(
+            text=f"ℹ️ Hallo {name_plain}, deine Rolle wurde auf {new_role} geändert.",
+            target=uid
+        )
+        return
+
+    # ✅ Freischalten und Rolle setzen
+    user_data["status"] = "inactive"
+    user_data["role"] = new_role
+    update_config()
+
+    await update.message.reply_text(
+        f"✅ Benutzer {name} wurde freigeschaltet (Status: *inactive*, Rolle: *{new_role}*).",
+        parse_mode="Markdown"
+    )
+
+    # 📬 Zielnutzer benachrichtigen
+    await send_telegram_message(
+        text=f"👋 Hallo {name_plain}, du wurdest soeben freigeschaltet! Du kannst jetzt /start verwenden um den Bot zu aktivieren.",
+        target=uid
+    )
 
 # Funktion zum Senden von Nachrichten
-async def send_telegram_message(text, target="active"):
+async def send_telegram_message(text, target="active", parse_mode=None):
     """
     Sende eine Telegram-Nachricht über den Bot.
     
@@ -531,59 +569,60 @@ async def send_telegram_message(text, target="active"):
     - target (str|int): Steuert, an wen gesendet wird:
         * "active" → alle Nutzer mit Status "active"
         * "admin"  → alle Nutzer mit Rolle "admin"
-        * <chat_id> (str oder int) → genau an diesen Nutzer
+        * <chat_id> (str oder int, auch negativ für Gruppen) → genau an diesen Nutzer
+    - parse_mode (str|None): z.B. "Markdown"
     """
 
-    try:
-        # 👤 Direkt an eine bestimmte Chat-ID senden
-        if isinstance(target, (str, int)) and str(target).isdigit():
-            await bot.send_message(chat_id=str(target), text=text)
-            return
-
-        # 🔁 Durch alle Nutzer in der Konfigurationsdatei iterieren
-        for chat_id, data in user_config.items():
-            # Aktuellen Status und Rolle des Nutzers auslesen
+    # 👤 Direkt an eine bestimmte Chat-ID senden
+    if str(target).lstrip("-").isdigit():
+        recipients = [str(target)]
+    else:
+        # 🔁 Empfänger aus der Konfiguration ermitteln.
+        # list(...) erstellt eine Kopie, da sich user_config während der awaits ändern kann.
+        recipients = []
+        for chat_id, data in list(user_config.items()):
             status = data.get("status", "new")  # fallback: 'new'
             role = data.get("role", "user")     # fallback: 'user'
 
-            # 🎯 Ziel: Alle freigeschalteten (aktiven) Nutzer
             if target == "active" and status == "active":
-                await bot.send_message(chat_id=chat_id, text=text)
-
-            # 🎯 Ziel: Alle Nutzer mit Admin-Rechten
+                recipients.append(chat_id)
             elif target == "admin" and role == "admin":
-                await bot.send_message(chat_id=chat_id, text=text)
+                recipients.append(chat_id)
 
-    except Exception as e:
-        # 🛑 Fehler beim Senden protokollieren
-        log(f"Fehler beim Telegram-Versand an '{target}': {e}")
-        log_error(e, context = "Send Telegram Message: Fehler beim Telegram-Versand.")
+    for chat_id in recipients:
+        # Fehler pro Empfänger abfangen, damit ein Nutzer (z.B. Bot blockiert)
+        # nicht den Versand an alle anderen verhindert.
+        try:
+            await bot.send_message(chat_id=chat_id, text=text, parse_mode=parse_mode)
+        except Exception as e:
+            log(f"Fehler beim Telegram-Versand an '{chat_id}': {e}")
+            log_error(e, context = f"Send Telegram Message: Fehler beim Telegram-Versand an {chat_id} (Ziel: {target}).")
 
 # Wenn die Filter einen Treffer finden...
 async def handle_match(chat_id, username, dx_data):
     """Aktion bei Treffer mit geparsten DX-Daten."""
     try:
         # Daten aus dem Dictionary extrahieren
-        sender = dx_data.get("sender_call", "N/A")
-        target = dx_data.get("target_call", "N/A")
-        freq   = dx_data.get("frequency", 0.0)
-        band   = dx_data.get("band", "unknown")
-        mode   = dx_data.get("mode", "n/a")
-        time   = dx_data.get("time_utc", "")
-        comment = dx_data.get("comment", "")
+        sender = dx_data.get("sender_call") or "N/A"
+        target = dx_data.get("target_call") or "N/A"
+        freq   = dx_data.get("frequency") or 0.0
+        band   = dx_data.get("band") or "unknown"
+        mode   = dx_data.get("mode") or "n/a"
+        time   = dx_data.get("time_utc") or ""
+        comment = dx_data.get("comment") or ""
 
         # Protokollieren
-        log(f"Treffer für {username} gefunden: {target} auf {freq} kHz ({band}, {mode})")
+        log(f"Treffer für {username or chat_id} gefunden: {target} auf {freq} kHz ({band}, {mode})")
 
         # Nachrichtentext formatieren
         message = (
             f"📡 *DX-Cluster Treffer:*\n"
-            f"• *Call:* `{target}`\n"
+            f"• *Call:* `{md_code(target)}`\n"
             f"• *Frequenz:* `{freq:.1f} kHz`\n"
-            f"• *Band:* `{band}`\n"
-            f"• *Betriebsart:* `{mode}`\n"
-            f"• *Kommentar:* `{comment}`\n"
-            f"• *Von:* `{sender}` um `{time}`"
+            f"• *Band:* `{md_code(band)}`\n"
+            f"• *Betriebsart:* `{md_code(mode)}`\n"
+            f"• *Kommentar:* `{md_code(comment) or '-'}`\n"
+            f"• *Von:* `{md_code(sender)}` um `{md_code(time)}`"
         )
 
         # Senden über Telegram Bot
@@ -599,10 +638,33 @@ async def handle_match(chat_id, username, dx_data):
         log(f"Fehler beim Senden der Telegram-Nachricht: {e}")
         log_error(e, context = "Handle Match: Fehler beim Telegram-Versand.")
 
+# Prüft, ob ein Spot zu den Filtern eines Nutzers passt
+def spot_matches_user(data, target, sender) -> bool:
+    prefix = data.get('prefix', [])
+    suffix = data.get('suffix', [])
+    call = data.get('call', [])
+    radius_active = data.get("radius") == "on"
+
+    # 🔍 Führe Matching auf dem Zielrufzeichen durch
+    filter_match = (
+        any(target.startswith(p) for p in prefix)
+        or any(target.endswith(s) for s in suffix)
+        or target in call
+    )
+
+    # Logik:
+    # - Wenn Radius aus ist: ganz normal
+    # - Wenn Radius an ist: dann muss ein Radius-Match UND ein Benutzerfilter-Match vorliegen
+    if radius_active:
+        radius_match = any(sender.startswith(r) for r in RADIUS_PREFIXES)
+        return radius_match and filter_match
+    return filter_match
+
 # Telnet Verbindung aufbauen und halten. Erhaltene Zeilen Parser übergeben und Treffer in Filtern suchen.
 async def monitor_connection():
     """Verbindung aufbauen und Daten überwachen."""
     while True:
+        writer = None
         try:
             log(f"Verbinde mit {HOST}:{PORT} ...")
             await send_telegram_message(f"Versuche Verbindung zu {HOST}:{PORT}", target = "admin")
@@ -625,7 +687,7 @@ async def monitor_connection():
             # Clear Filter und setze Prefix-Filter
             writer.write("CLEAR/SPOTS\n")
             writer.write("CLEAR/ANN\n")
-            writer.write("CLEAR/WCY\nn")
+            writer.write("CLEAR/WCY\n")
             writer.write("CLEAR/WWV\n")
             await asyncio.sleep(1)
             
@@ -641,7 +703,12 @@ async def monitor_connection():
 
             # Endlosschleife zum Lesen der Daten
             while True:
-                line = await reader.readline()
+                try:
+                    # Timeout, damit eine "tote" Verbindung (z.B. halboffene TCP-Verbindung) erkannt wird
+                    line = await asyncio.wait_for(reader.readline(), timeout=READ_TIMEOUT)
+                except asyncio.TimeoutError:
+                    raise ConnectionError(f"Seit {READ_TIMEOUT} Sekunden keine Daten empfangen")
+
                 if not line:
                     raise ConnectionError("Verbindung unterbrochen")
                     
@@ -658,51 +725,48 @@ async def monitor_connection():
                     log(f"Parse-Fehler: {e} | Zeile: {line}")
                     log_error(e, context = f"Parse-Fehler: {line}")
                     continue  # Fehlerhafte Zeile überspringen
-                
+
                 target = dx_data["target_call"]
                 sender = dx_data["sender_call"]
-                frequency = dx_data["frequency"]
-                band = dx_data["band"]
-                mode = dx_data["mode"]
-                comment = dx_data["comment"]
+
+                # Spot in die Tages-Logdatei schreiben
+                try:
+                    log_dx_spot(dx_data["frequency"], dx_data["band"], dx_data["mode"],
+                                sender, target, dx_data["comment"])
+                except Exception as e:
+                    log_error(e, context = "Fehler beim Schreiben des DX-Logs.")
                 
-                # Für alle user in user_config prüfen
-                for chat_id, data in user_config.items():
+                # Für alle user in user_config prüfen.
+                # list(...) erstellt eine Kopie: während der awaits können neue User hinzukommen,
+                # sonst gäbe es "dictionary changed size during iteration".
+                for chat_id, data in list(user_config.items()):
                     if data.get('status') != 'active':
                         continue  # Nur aktive user berücksichtigen
 
-                    prefix = data.get('prefix', [])
-                    suffix = data.get('suffix', [])
-                    call = data.get('call', [])
-                    user = data.get('username', [])
-                    radius_active = data.get("radius") == "on"
+                    if spot_matches_user(data, target, sender):
+                        await handle_match(chat_id, data.get('username'), dx_data)
 
-                    # 🔍 Führe Matching auf dem Zielrufzeichen durch
-                    prefix_match = any(target.startswith(p) for p in prefix)
-                    suffix_match = any(target.endswith(s) for s in suffix)
-                    call_match   = target in call
-                    radius_match = any(sender.startswith(r) for r in RADIUS_PREFIXES)  
-
-                    # Logik:
-                    # - Wenn Radius aus ist: ganz normal
-                    # - Wenn Radius an ist: dann muss ein Radius-Match UND ein Benutzerfilter-Match vorliegen
-                    if radius_active:
-                        if radius_match and (prefix_match or suffix_match or call_match):
-                            await handle_match(chat_id, user, dx_data)
-                    else:
-                        if prefix_match or suffix_match or call_match:
-                            await handle_match(chat_id, user, dx_data)
-
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             await send_telegram_message(f"❌ Telnet-Verbindung verloren: {e}", target = "admin")
             log (f"Fehler: {e}")
             log (f"Neuer Verbindungsversuch in {RECONNECT_INTERVAL} Sekunden ...")
-            log_error(e, context = "Telnet-Verbindung verloren!}")
+            log_error(e, context = "Telnet-Verbindung verloren!")
             await asyncio.sleep(RECONNECT_INTERVAL)
+        finally:
+            # Alte Verbindung immer schließen, bevor neu verbunden wird
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
 
 # Telegram-Bot starten und mit Befehlen reagieren
 async def start_bot_and_monitor():
+    global bot
     application = Application.builder().token(bot_token).build()
+    bot = application.bot
 
     # Befehlshandler hinzufügen
     application.add_handler(CommandHandler("start", start))
@@ -716,19 +780,16 @@ async def start_bot_and_monitor():
     await application.initialize()
     await application.start()
     await application.updater.start_polling()
-    await send_telegram_message("🔄 DX-Cluster Monitor gestartet", target = "admin")
+    try:
+        await send_telegram_message("🔄 DX-Cluster Monitor gestartet", target = "admin")
 
-    # Starte Telnet-Monitoring parallel
-    telnet_task = asyncio.create_task(monitor_connection())
-
-    # Warte bis der Bot gestoppt wird (z. B. via Signal)
-    await application.updater.wait_until_closed()
-    
-
-    # Danach beende sauber alles
-    await telnet_task
-    await application.stop()
-    await application.shutdown()
+        # Telnet-Monitoring läuft, bis das Programm beendet wird (z.B. Strg+C)
+        await monitor_connection()
+    finally:
+        # Danach beende sauber alles
+        await application.updater.stop()
+        await application.stop()
+        await application.shutdown()
 
 # Main-Funktion starten
 if __name__ == '__main__':
@@ -736,9 +797,7 @@ if __name__ == '__main__':
     load_config()
     # Starte den Bot und das Telnet-Monitoring innerhalb einer Event-Schleife
     try:
-        loop = asyncio.get_event_loop()
-        loop.create_task(start_bot_and_monitor())
-        loop.run_forever()
-    except KeyboardInterrupt as e:
+        asyncio.run(start_bot_and_monitor())
+    except KeyboardInterrupt:
         log("Beendet durch Benutzer.")
-        log_error(e, context = "Script beendet!")
+        log_message("Script beendet durch Benutzer.", level="info")

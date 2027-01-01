@@ -1,9 +1,10 @@
 # log_util.py
 import csv
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
-LOG_DIR = "log"
+# Log-Ordner relativ zum Skript, nicht zum Arbeitsverzeichnis
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log")
 os.makedirs(LOG_DIR, exist_ok=True)
 
 DX_HEADERS = [
@@ -20,10 +21,10 @@ MESSAGE_HEADERS = ["timestamp", "level", "message"]
 ERROR_HEADERS = ["timestamp", "exception_type", "exception_msg", "details"]
 
 def get_timestamp():
-    return datetime.utcnow().isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 def get_date_str():
-    return datetime.utcnow().strftime("%Y-%m-%d")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 def get_dx_logfile_path():
     """Pfad zur tagesbezogenen DX-Logdatei."""
